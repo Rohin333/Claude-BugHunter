@@ -703,13 +703,42 @@ def _signal_hit(signal, text: str) -> bool:
     return signal.lower() in text
 
 
+_Q3_NEGATORS = ("not", "never", "no")
+
+
+def _strong_disavowal(norm: str) -> bool:
+    # A STRONG phrase disavows the asset unless it is itself negated:
+    # "not out of scope" means in scope. Phrases that already begin with a
+    # negator ("not in scope") are disavowals in their own right.
+    for phrase in _Q3_STRONG:
+        for m in re.finditer(r"\b" + re.escape(phrase) + r"\b", norm):
+            if phrase.startswith(_Q3_NEGATORS):
+                return True
+            prev_words = re.findall(r"[a-z']+", norm[: m.start()])
+            prev = prev_words[-1] if prev_words else ""
+            if prev in _Q3_NEGATORS or prev.endswith("n't"):
+                continue
+            return True
+    return False
+
+
+def _weak_disavowal(value: str) -> bool:
+    # A WEAK word disavows scope only as a standalone assessment of the asset,
+    # not when it is glued into a hostname or identifier
+    # ("Asset: unknown-service.example.com" is a real target, not "unknown").
+    for w in _Q3_WEAK:
+        if re.search(r"(?<![\w.-])" + re.escape(w) + r"(?![\w-])(?!\.\w)", value):
+            return True
+    return False
+
+
 def _q3_scope_negated(text: str) -> bool:
     for ln in text.splitlines():
         norm = ln.replace("-", " ").lower()
-        if any(phrase in norm for phrase in _Q3_STRONG):
+        if _strong_disavowal(norm):
             return True
         key = norm.split(":", 1)[0].strip("*`•# ").strip()
-        if key in _Q3_SCOPE_KEYS and any(w in norm for w in _Q3_WEAK):
+        if key in _Q3_SCOPE_KEYS and ":" in ln and _weak_disavowal(ln.split(":", 1)[1].lower()):
             return True
     return False
 
@@ -1145,7 +1174,9 @@ def cmd_scope_import(args: argparse.Namespace) -> int:
                 warn(f"program submission state is {rec.get('submission_state')!r}")
             warn(f"{program.platform}/{program.handle} from {where}")
         elif args.json:
-            program = si.program_from_json(json.loads(Path(args.json).read_text(encoding="utf-8")))
+            program = si.program_from_json(
+                json.loads(Path(args.json).read_text(encoding="utf-8")),
+                allow_partial=getattr(args, "allow_partial", False))
             program.source = "HackerOne MCP / JSON"
         else:
             raw = sys.stdin.read() if args.text == "-" else Path(args.text).read_text(encoding="utf-8")
@@ -1177,6 +1208,10 @@ def cmd_scope_import(args: argparse.Namespace) -> int:
         warn("entries under '## Needs manual review' are NOT rules until you move them")
     if s["in_rules"] == 0:
         warn("no in-scope host rules: default deny will reject every target")
+    if getattr(program, "partial", False):
+        warn("PARTIAL scope import (--allow-partial): the export was truncated, so missing "
+             "out-of-scope rules may leave excluded hosts testable — re-import a complete "
+             "export before running the engine")
     return 0
 
 
@@ -1284,6 +1319,9 @@ def main() -> int:
                           help="use a local bounty-targets-data dump instead of downloading it")
     p_import.add_argument("--refresh", action="store_true",
                           help="re-download the dump even if the cached copy is fresh (<6h)")
+    p_import.add_argument("--allow-partial", action="store_true",
+                          help="import a truncated HackerOne export anyway (dangerous: missing "
+                               "out-of-scope rules can leave excluded hosts testable)")
     p_import.set_defaults(func=cmd_scope_import)
 
     args = parser.parse_args()
